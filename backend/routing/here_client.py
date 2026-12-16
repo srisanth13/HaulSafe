@@ -14,7 +14,7 @@ from routing.exceptions import (
     UpstreamRoutingError,
     UpstreamTimeoutError,
 )
-from routing.polyline import compute_bbox, merge_section_polylines
+from routing.polyline import compute_bbox, decode_here_polyline, merge_section_polylines
 from routing.serializers import EMPTY_TRUCK_WEIGHT_LB
 
 HERE_GEOCODE_URL = 'https://geocode.search.hereapi.com/v1/geocode'
@@ -363,11 +363,48 @@ class HereClient:
         total_base_duration_s = 0
         total_length_m = 0
         notices: list[dict[str, str]] = []
+        manoeuvres: list[dict[str, Any]] = []
         highway_length_m = 0
         span_total_m = 0
 
         for section in sections:
-            encoded_polylines.append(section.get('polyline'))
+            sec_poly = section.get('polyline')
+            encoded_polylines.append(sec_poly)
+            raw_actions = section.get('actions') or []
+            sec_coords: list[list[float]] = []
+            if raw_actions and sec_poly:
+                sec_coords = decode_here_polyline(sec_poly)
+
+            for act in raw_actions:
+                offset = int(act.get('offset', 0))
+                if sec_coords:
+                    clamped = max(0, min(offset, len(sec_coords) - 1))
+                    pt = sec_coords[clamped]
+                    m_lng, m_lat = float(pt[0]), float(pt[1])
+                else:
+                    m_lng, m_lat = None, None
+
+                road_obj = act.get('nextRoad') or act.get('currentRoad') or {}
+                road_names = road_obj.get('name') or road_obj.get('number') or []
+                road_name = (
+                    str(road_names[0].get('value'))
+                    if road_names and isinstance(road_names[0], dict) and road_names[0].get('value')
+                    else None
+                )
+                manoeuvres.append(
+                    {
+                        'index': len(manoeuvres),
+                        'action': str(act.get('action') or ''),
+                        'direction': act.get('direction'),
+                        'instruction': str(act.get('instruction') or ''),
+                        'length_meters': int(act.get('length', 0)),
+                        'duration_seconds': int(act.get('duration', 0)),
+                        'offset': offset,
+                        'lat': m_lat,
+                        'lng': m_lng,
+                        'road_name': road_name,
+                    }
+                )
             summary = section.get('summary') or {}
             sec_len = int(summary.get('length', 0))
             total_duration_s += int(summary.get('duration', 0))
@@ -461,6 +498,7 @@ class HereClient:
                 'type': 'LineString',
                 'coordinates': decoded['coordinates'],
             },
+            'manoeuvres': manoeuvres,
             'notices': notices,
             'avoidance_warnings': [
                 n['title']
@@ -531,7 +569,7 @@ class HereClient:
             'origin': f"{origin['lat']},{origin['lng']}",
             'destination': f"{destination['lat']},{destination['lng']}",
             'departureTime': departure_iso,
-            'return': 'polyline,summary,routeLabels',
+            'return': 'polyline,summary,routeLabels,actions,instructions',
             'routingMode': 'fast',
             **self._build_vehicle_params(gross_weight_kg, truck),
         }

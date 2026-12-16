@@ -419,7 +419,7 @@ class HereRoutingAndFallbackTests(APITestCase):
         routing_params = mock_get.call_args_list[2].kwargs['params']
         self.assertEqual(routing_params['departureTime'], '2026-12-20T08:00:00-06:00')
         self.assertEqual(routing_params['vehicle[grossWeight]'], 24948)
-        self.assertEqual(routing_params['return'], 'polyline,summary,routeLabels')
+        self.assertEqual(routing_params['return'], 'polyline,summary,routeLabels,actions,instructions')
         self.assertNotIn('notices', routing_params['return'])
 
         # Verify via-point fallback preserved truck mode, vehicle weight, and departureTime
@@ -499,7 +499,7 @@ class HereRoutingAndFallbackTests(APITestCase):
 
         for call in mock_get.call_args_list:
             params = call.kwargs['params']
-            self.assertEqual(params['return'], 'polyline,summary,routeLabels')
+            self.assertEqual(params['return'], 'polyline,summary,routeLabels,actions,instructions')
             self.assertNotIn('notices', params['return'])
 
     @patch('routing.here_client.requests.Session.get')

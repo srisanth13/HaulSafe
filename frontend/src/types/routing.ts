@@ -165,6 +165,19 @@ export interface RoutePlanRequest {
   max_routes?: number;
 }
 
+export interface RouteManoeuvre {
+  index: number;
+  action: string;
+  direction?: string | null;
+  instruction: string;
+  length_meters: number;
+  duration_seconds: number;
+  offset: number;
+  lat: number | null;
+  lng: number | null;
+  road_name?: string | null;
+}
+
 export interface RouteNotice {
   code: string;
   title: string;
@@ -301,6 +314,7 @@ export interface TruckRoute {
     coordinates: [number, number][];
   };
   notices: RouteNotice[];
+  manoeuvres?: RouteManoeuvre[];
   avoidance_warnings?: string[];
   checkpoints?: RouteCheckpoint[];
   segments?: RouteSegment[];

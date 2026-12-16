@@ -26,6 +26,8 @@ interface DriverTripPanelProps {
   onEndTrip: () => void;
   onCenterOnDriver: () => void;
   onRefreshRemainingWeather?: () => void;
+  navEnabled?: boolean;
+  onToggleNavigation?: () => void;
 }
 
 export function DriverTripPanel({
@@ -39,6 +41,8 @@ export function DriverTripPanel({
   onEndTrip,
   onCenterOnDriver,
   onRefreshRemainingWeather,
+  navEnabled = false,
+  onToggleNavigation,
 }: DriverTripPanelProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -131,6 +135,17 @@ export function DriverTripPanel({
             title="Center map on live truck position"
           >
             <Crosshair size={14} /> Center
+          </button>
+        )}
+        {onToggleNavigation && (
+          <button
+            type="button"
+            className={`btn-secondary trip-btn ${navEnabled ? 'active-toggle' : ''}`}
+            onClick={onToggleNavigation}
+            aria-pressed={navEnabled}
+            title={navEnabled ? 'Disable Turn-by-Turn Navigation' : 'Enable Turn-by-Turn Navigation'}
+          >
+            <Navigation size={14} /> {navEnabled ? 'Disable Navigation' : 'Enable Navigation'}
           </button>
         )}
       </div>

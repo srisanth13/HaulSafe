@@ -13,6 +13,7 @@ import { CheckpointTable } from './components/CheckpointTable';
 import { DriverTripPanel } from './components/DriverTripPanel';
 import { DriveWaitPanel } from './components/DriveWaitPanel';
 import { ForecastSlider } from './components/ForecastSlider';
+import { NavigationAssistant } from './components/NavigationAssistant';
 import { PoiPanel } from './components/PoiPanel';
 import { RiskTimelineChart } from './components/RiskTimelineChart';
 import { RouteComparisonTable } from './components/RouteComparisonTable';
@@ -102,6 +103,8 @@ export function App() {
   const [driverPosition, setDriverPosition] = useState<DriverGpsPosition | null>(null);
   const [gpsError, setGpsError] = useState<string | null>(null);
   const [centerOnDriverSeq, setCenterOnDriverSeq] = useState(0);
+  const [navEnabled, setNavEnabled] = useState(false);
+  const [navVoiceEnabled, setNavVoiceEnabled] = useState(true);
   const watchIdRef = useRef<number | null>(null);
   const tripStartedAtRef = useRef<number | null>(null);
 
@@ -543,6 +546,8 @@ export function App() {
           onEndTrip={handleEndTrip}
           onCenterOnDriver={() => setCenterOnDriverSeq((n) => n + 1)}
           onRefreshRemainingWeather={handleRefreshRemainingWeather}
+          navEnabled={navEnabled}
+          onToggleNavigation={() => setNavEnabled((prev) => !prev)}
         />
 
         <RouteList
@@ -705,6 +710,16 @@ export function App() {
             onDeletePin={() => setDroppedPin(null)}
             onAddPinAsWaypoint={handleAddPinAsWaypoint}
             onToggleTraffic={handleToggleTraffic}
+          />
+          <NavigationAssistant
+            route={selectedRoute}
+            enabled={navEnabled}
+            voiceEnabled={navVoiceEnabled}
+            tripStatus={tripStatus}
+            driverPosition={driverPosition}
+            gpsError={gpsError}
+            onToggleVoice={() => setNavVoiceEnabled((v) => !v)}
+            onDisableNavigation={() => setNavEnabled(false)}
           />
         </div>
       </main>
