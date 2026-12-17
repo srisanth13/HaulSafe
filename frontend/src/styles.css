@@ -1911,6 +1911,38 @@ select:focus {
   box-shadow: 0 6px 18px rgba(2, 6, 23, 0.35);
 }
 
+.eta-scenarios-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.eta-scenarios-panel h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 0.84rem;
+}
+
+.eta-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.eta-routes-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.eta-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @media print {
   .app-shell {
     display: block;

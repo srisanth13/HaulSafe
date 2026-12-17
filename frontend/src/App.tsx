@@ -12,6 +12,7 @@ import { AlertsPanel } from './components/AlertsPanel';
 import { CheckpointTable } from './components/CheckpointTable';
 import { DriverTripPanel } from './components/DriverTripPanel';
 import { DriveWaitPanel } from './components/DriveWaitPanel';
+import { EtaScenariosPanel } from './components/EtaScenariosPanel';
 import { ForecastSlider } from './components/ForecastSlider';
 import { NavigationAssistant } from './components/NavigationAssistant';
 import { PoiPanel } from './components/PoiPanel';
@@ -36,7 +37,7 @@ import type {
 } from './types/routing';
 import { applyForecastOffsetToPlan } from './utils/forecastTimeline';
 
-type DashboardTab = 'comparison' | 'checkpoints' | 'timeline' | 'alerts' | 'facilities';
+type DashboardTab = 'comparison' | 'checkpoints' | 'eta' | 'timeline' | 'alerts' | 'facilities';
 type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'haulsafe:theme';
@@ -583,6 +584,15 @@ export function App() {
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeTab === 'eta'}
+                className={`tab-btn ${activeTab === 'eta' ? 'active' : ''}`}
+                onClick={() => setActiveTab('eta')}
+              >
+                ETA Scenarios
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeTab === 'timeline'}
                 className={`tab-btn ${activeTab === 'timeline' ? 'active' : ''}`}
                 onClick={() => setActiveTab('timeline')}
@@ -631,6 +641,13 @@ export function App() {
                   route={selectedRoute}
                   focusedCheckpointIndex={focusedCheckpoint?.index ?? null}
                   onSelectCheckpoint={setFocusedCheckpoint}
+                />
+              )}
+              {activeTab === 'eta' && (
+                <EtaScenariosPanel
+                  plan={effectivePlan}
+                  selectedRoute={selectedRoute}
+                  onSelectRoute={handleSelectRoute}
                 />
               )}
               {activeTab === 'timeline' && <RiskTimelineChart route={selectedRoute} />}
