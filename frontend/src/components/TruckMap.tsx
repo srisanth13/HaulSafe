@@ -123,9 +123,11 @@ function buildCheckpointPopupNode(props: Record<string, unknown>): HTMLElement {
   const weather = document.createElement('div');
   weather.className = 'map-popup-weather';
   weather.textContent =
-    `Wind ${Number(props.windMph ?? 0).toFixed(1)} mph · ` +
-    `Rain ${Number(props.rainfallIn ?? 0).toFixed(2)} in · ` +
-    `Snow ${Number(props.snowfallIn ?? 0).toFixed(2)} in`;
+    props.hasWeather === false
+      ? 'Weather data unavailable'
+      : `Wind ${Number(props.windMph ?? 0).toFixed(1)} mph · ` +
+        `Rain ${Number(props.rainfallIn ?? 0).toFixed(2)} in · ` +
+        `Snow ${Number(props.snowfallIn ?? 0).toFixed(2)} in`;
   root.appendChild(weather);
 
   return root;
@@ -726,6 +728,7 @@ export function TruckMap({
 
       if (checkpointSource) {
         const cpFeatures = (activeRoute?.checkpoints ?? []).map((cp) => {
+          const hasWeather = Boolean(cp.weather);
           const riskLevel = cp.risk?.level ?? 0;
           return {
             type: 'Feature' as const,
@@ -733,12 +736,13 @@ export function TruckMap({
               kind: cp.kind,
               distanceMiles: cp.distance_miles,
               etaDisplay: cp.eta_display,
+              hasWeather,
               windMph: cp.weather?.wind_speed_mph ?? 0,
               rainfallIn: cp.weather?.rainfall_in ?? 0,
               snowfallIn: cp.weather?.snowfall_in ?? 0,
-              riskLevel,
-              riskLabel: cp.risk?.label ?? '',
-              riskColor: RISK_HEX_COLORS[riskLevel] ?? '#f8fafc',
+              riskLevel: cp.risk ? riskLevel : -1,
+              riskLabel: cp.risk?.label ?? (hasWeather ? '' : 'Unknown'),
+              riskColor: cp.risk ? (RISK_HEX_COLORS[riskLevel] ?? '#f8fafc') : '#64748b',
               mileLabel:
                 cp.kind === 'origin'
                   ? 'Start'

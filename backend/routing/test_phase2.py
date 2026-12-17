@@ -47,9 +47,11 @@ def _mock_open_meteo_payload(
     }
 
 
-def _mock_resp(status_code: int, data) -> Mock:
+def _mock_resp(status_code: int, data, headers: dict | None = None, text: str = '') -> Mock:
     resp = Mock()
     resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.text = text
     resp.json.return_value = data
     return resp
 
@@ -347,3 +349,119 @@ class WeatherReliabilityAndScaleTests(TestCase):
 
         self.assertEqual(mock_get.call_count, 2)
         self.assertEqual(mock_sleep.call_count, 1)
+
+    @patch('routing.services.weather_service.time.sleep')
+    @patch('routing.services.weather_service.requests.Session.get')
+    def test_429_respects_retry_after_sets_cooldown_and_does_not_loop(self, mock_get, mock_sleep):
+        from routing.exceptions import UpstreamRateLimitError
+
+        mock_get.return_value = _mock_resp(
+            429,
+            {'error': True, 'reason': 'Daily API request limit exceeded.'},
+            headers={'Retry-After': '300'},
+            text='Daily API request limit exceeded.',
+        )
+        routes = [
+            {
+                'checkpoints': [
+                    {'index': 0, 'lat': 41.88, 'lng': -87.63, 'eta_utc': '2026-12-20T14:00:00Z'},
+                ]
+            }
+        ]
+        svc = OpenMeteoWeatherService()
+        with self.assertRaises(UpstreamRateLimitError):
+            svc.attach_weather_to_routes(routes, allow_degraded=False)
+
+        # Must stop immediately on long Retry-After without sleeping/retrying
+        self.assertEqual(mock_get.call_count, 1)
+        self.assertEqual(mock_sleep.call_count, 0)
+
+        # Subsequent call during cooldown must not hit external API at all
+        with self.assertRaises(UpstreamRateLimitError):
+            svc.attach_weather_to_routes(routes, allow_degraded=False)
+        self.assertEqual(mock_get.call_count, 1)
+
+    @patch('routing.services.weather_service.requests.Session.get')
+    def test_degraded_mode_uses_stale_cache_and_prevents_false_low_risk_on_missing(self, mock_get):
+        from routing.services.risk_service import score_and_rank_routes
+        from routing.services.weather_service import _cache_key, _coord_key
+
+        start_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        mock_get.return_value = _mock_resp(
+            200,
+            _mock_open_meteo_payload(start_utc, hours=48, wind_val=28.0),
+        )
+
+        # 1. Populate both fresh and stale cache
+        route_cached = {
+            'id': 'r1',
+            'summary': {'duration_seconds': 3600, 'length_meters': 100000},
+            'checkpoints': [
+                {'index': 0, 'distance_miles': 0.0, 'lat': 41.88, 'lng': -87.63, 'eta_utc': start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')},
+                {'index': 1, 'distance_miles': 25.0, 'lat': 41.88, 'lng': -87.63, 'eta_utc': start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')},
+            ],
+        }
+        svc = OpenMeteoWeatherService()
+        svc.attach_weather_to_routes([route_cached], allow_degraded=True)
+
+        # Expire fresh key only; simulate 429 on refresh
+        ck = _coord_key(41.88, -87.63)
+        fd = svc._compute_forecast_days([route_cached])
+        cache.delete(_cache_key(ck[0], ck[1], fd))
+        mock_get.return_value = _mock_resp(
+            429,
+            {'error': True},
+            headers={'Retry-After': '600'},
+            text='Daily API request limit exceeded.',
+        )
+
+        meta_stale = svc.attach_weather_to_routes([route_cached], allow_degraded=True)
+        self.assertEqual(meta_stale['status'], 'stale')
+        self.assertEqual(meta_stale['stale_hits'], 1)
+        self.assertTrue(route_cached['checkpoints'][0]['weather_stale'])
+        self.assertIn('cached weather', meta_stale['warning'].lower())
+
+        # 2. Uncached coordinate during 429 must stay None and withhold safe recommendation
+        route_uncached = {
+            'id': 'r2',
+            'summary': {'duration_seconds': 3600, 'length_meters': 100000},
+            'checkpoints': [
+                {'index': 0, 'distance_miles': 0.0, 'lat': 35.0, 'lng': -100.0, 'eta_utc': start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')},
+                {'index': 1, 'distance_miles': 25.0, 'lat': 35.0, 'lng': -100.0, 'eta_utc': start_utc.strftime('%Y-%m-%dT%H:%M:%SZ')},
+            ],
+        }
+        meta_unavail = svc.attach_weather_to_routes([route_uncached], allow_degraded=True)
+        self.assertEqual(meta_unavail['status'], 'unavailable')
+        self.assertIsNone(route_uncached['checkpoints'][0]['weather'])
+
+        ranked, rec = score_and_rank_routes(
+            [route_uncached],
+            cargo_weight_lb=20000.0,
+            allow_unavailable_weather=True,
+            weather_meta=meta_unavail,
+        )
+        self.assertTrue(ranked[0]['weather_unavailable'])
+        self.assertIsNone(ranked[0]['risk_summary'])
+        self.assertIsNone(ranked[0]['checkpoints'][0]['risk'])
+        self.assertIsNone(rec['recommended_route_id'])
+        self.assertTrue(rec['weather_unavailable'])
+
+    @patch('routing.services.weather_service.requests.Session.get')
+    def test_deduplicates_concurrent_in_flight_batch_requests(self, mock_get):
+        from concurrent.futures import ThreadPoolExecutor
+        import time as _time
+
+        start_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+
+        def _slow_resp(*args, **kwargs):
+            _time.sleep(0.05)
+            return _mock_resp(200, _mock_open_meteo_payload(start_utc, hours=12))
+
+        mock_get.side_effect = _slow_resp
+        svc = OpenMeteoWeatherService()
+        coords = [(41.75, -87.75)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: svc._fetch_batch_once_deduped(coords, forecast_days=3), range(4)))
+
+        self.assertEqual(len(results), 4)
+        self.assertEqual(mock_get.call_count, 1)

@@ -1,11 +1,10 @@
 services:
   - type: web
-    name: haulsafe-api
+    name: haulsafe
     runtime: python
-    rootDir: backend
     plan: free
-    buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate --noinput
-    startCommand: gunicorn haulsafe.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 60
+    buildCommand: npm --prefix frontend ci && npm --prefix frontend run build && pip install -r backend/requirements.txt && python backend/manage.py collectstatic --noinput && python backend/manage.py migrate --noinput
+    startCommand: gunicorn --chdir backend haulsafe.wsgi:application --bind 0.0.0.0:$PORT --workers 2 --timeout 60
     healthCheckPath: /api/health/
     envVars:
       - key: PYTHON_VERSION
@@ -16,10 +15,6 @@ services:
         generateValue: true
       - key: DJANGO_ALLOWED_HOSTS
         value: .onrender.com
-      - key: CORS_ALLOWED_ORIGINS
-        sync: false
-      - key: CORS_ALLOWED_ORIGIN_REGEXES
-        value: ^https://.*\.vercel\.app$
       - key: HERE_API_KEY
         sync: false
       - key: HERE_REQUEST_TIMEOUT_SECONDS

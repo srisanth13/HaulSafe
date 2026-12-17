@@ -193,6 +193,8 @@ def score_and_rank_routes(
     cargo_weight_lb: float,
     routing_preference: str | list[str] = 'safest',
     routing_preferences: list[str] | None = None,
+    allow_unavailable_weather: bool = False,
+    weather_meta: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     Score all checkpoints and segments for each route, compute miles by risk category
@@ -217,8 +219,20 @@ def score_and_rank_routes(
                 f'Route {route.get("id")} has fewer than 2 checkpoints; cannot score segments.'
             )
 
+        route_weather_missing = False
         for cp in checkpoints:
-            cp['risk'] = score_checkpoint(cp, cargo_weight_lb)
+            if cp.get('weather') is None and allow_unavailable_weather:
+                cp['risk'] = None
+                route_weather_missing = True
+                continue
+            try:
+                cp['risk'] = score_checkpoint(cp, cargo_weight_lb)
+            except WeatherCoverageError:
+                if not allow_unavailable_weather:
+                    raise
+                cp['risk'] = None
+                route_weather_missing = True
+                continue
             for slot in cp.get('forecast_48h') or []:
                 if slot.get('available'):
                     try:
@@ -226,6 +240,21 @@ def score_and_rank_routes(
                     except WeatherCoverageError:
                         slot['available'] = False
 
+        duration_s = int(route['summary']['duration_seconds'])
+        length_m = int(route['summary'].get('length_meters', 0))
+        route['detour_vs_fastest'] = {
+            'extra_miles': round(max(0, length_m - fastest_length_m) / 1609.344, 1),
+            'extra_minutes': round(max(0, duration_s - fastest_duration_s) / 60.0),
+        }
+
+        if route_weather_missing:
+            route['weather_unavailable'] = True
+            route['segments'] = []
+            route['risk_summary'] = None
+            route['_sort_metrics'] = (2, 0, duration_s)
+            continue
+
+        route['weather_unavailable'] = False
         segments: list[dict[str, Any]] = []
         miles_by_level: dict[int, float] = {int(lvl): 0.0 for lvl in RiskLevel}
         total_miles = 0.0
@@ -319,20 +348,21 @@ def score_and_rank_routes(
             '_sort_metrics': sort_key,
         }
 
-    if len(prefs) > 1 and routes:
-        max_dur = max((int(r['summary']['duration_seconds']) for r in routes), default=1) or 1
-        max_delay = max((int(r['summary'].get('traffic_delay_seconds', 0)) for r in routes), default=1) or 1
+    scored_routes = [r for r in routes if r.get('risk_summary') is not None]
+    if len(prefs) > 1 and scored_routes:
+        max_dur = max((int(r['summary']['duration_seconds']) for r in scored_routes), default=1) or 1
+        max_delay = max((int(r['summary'].get('traffic_delay_seconds', 0)) for r in scored_routes), default=1) or 1
         max_risk_score = max(
             (
                 (r['risk_summary']['severe_miles'] * 3.0)
                 + (r['risk_summary']['high_miles'] * 2.0)
                 + r['risk_summary']['weighted_avg_risk']
-                for r in routes
+                for r in scored_routes
             ),
             default=1.0,
         ) or 1.0
 
-        for r in routes:
+        for r in scored_routes:
             rs = r['risk_summary']
             dur_s = int(r['summary']['duration_seconds'])
             del_s = int(r['summary'].get('traffic_delay_seconds', 0))
@@ -370,18 +400,41 @@ def score_and_rank_routes(
                 dur_s,
             )
 
-    ranked = sorted(routes, key=lambda r: r['risk_summary']['_sort_metrics'])
+    ranked = sorted(
+        routes,
+        key=lambda r: (
+            r.pop('_sort_metrics', None)
+            or (0, r['risk_summary'].pop('_sort_metrics', None))
+        ),
+    )
     for rank_idx, route in enumerate(ranked, start=1):
         route['rank'] = rank_idx
-        route['risk_summary'].pop('_sort_metrics', None)
 
-    all_have_no_travel = bool(ranked) and all(
-        r['risk_summary']['no_travel_miles'] > 0.0 for r in ranked
+    complete_routes = [r for r in ranked if r.get('risk_summary') is not None]
+    all_unavailable = bool(ranked) and not complete_routes
+    all_have_no_travel = bool(complete_routes) and all(
+        r['risk_summary']['no_travel_miles'] > 0.0 for r in complete_routes
     )
 
     pref_label = ' + '.join(p.replace('_', ' ') for p in prefs)
 
-    if all_have_no_travel:
+    if all_unavailable:
+        recommendation = {
+            'recommended_route_id': None,
+            'should_wait': False,
+            'weather_unavailable': True,
+            'routing_preference': primary_pref,
+            'routing_preferences': prefs,
+            'warning': (
+                (weather_meta or {}).get('warning')
+                or 'Weather data is unavailable for this corridor; safety recommendation is withheld.'
+            ),
+            'explanation': (
+                'Weather data is unavailable for one or more checkpoints; cannot verify safe '
+                'driving conditions or recommend a route.'
+            ),
+        }
+    elif all_have_no_travel:
         recommendation = {
             'recommended_route_id': None,
             'should_wait': True,
@@ -397,7 +450,7 @@ def score_and_rank_routes(
             ),
         }
     else:
-        top = ranked[0] if ranked else None
+        top = complete_routes[0] if complete_routes else None
         explanation = ''
         if top:
             rs = top['risk_summary']

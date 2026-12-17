@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import logging
 import math
+import threading
 import time
 from typing import Any
 
@@ -23,23 +24,33 @@ EXPECTED_WIND_UNITS = {'mp/h', 'mph'}
 EXPECTED_PRECIP_UNITS = {'inch', 'in'}
 EXPECTED_VISIBILITY_UNITS = {'m', 'meter', 'meters', 'ft', 'feet'}
 MAX_BATCH_LOCATIONS = 25
-MAX_CONCURRENT_BATCHES = 3
+MAX_CONCURRENT_BATCHES = 2
 MAX_RETRIES = 2
 RETRY_BACKOFF_BASE_SECONDS = 0.5
 COVERAGE_TOLERANCE = timedelta(minutes=30)
 METERS_PER_MILE = 1609.344
 FEET_PER_MILE = 5280.0
 FORECAST_SLIDER_MAX_HOURS = 48
+STALE_CACHE_TTL_SECONDS = 86400
+COOLDOWN_CACHE_KEY = 'haulsafe:openmeteo:cooldown_v5'
+
+_IN_FLIGHT_LOCK = threading.Lock()
+_IN_FLIGHT_EVENTS: dict[str, threading.Event] = {}
+_IN_FLIGHT_RESULTS: dict[str, list[dict[str, Any]] | Exception] = {}
 
 
 def _coord_key(lat: float, lng: float) -> tuple[float, float]:
-    # Group checkpoints onto a ~0.1 deg (~5-7 mi) weather grid to deduplicate
-    # overlapping corridor points across alternative routes.
-    return (round(float(lat), 1), round(float(lng), 1))
+    # Group checkpoints onto a 0.25 deg (~15-17 mi) weather grid matching
+    # Open-Meteo's NWP grid to minimize location quota usage across routes.
+    return (round(float(lat) * 4.0) / 4.0, round(float(lng) * 4.0) / 4.0)
 
 
 def _cache_key(lat_r: float, lng_r: float, forecast_days: int) -> str:
-    return f'haulsafe:openmeteo:v4:{lat_r:.2f}:{lng_r:.2f}:d{forecast_days}'
+    return f'haulsafe:openmeteo:v5:{lat_r:.2f}:{lng_r:.2f}:d{forecast_days}'
+
+
+def _stale_cache_key(lat_r: float, lng_r: float, forecast_days: int) -> str:
+    return f'haulsafe:openmeteo:v5_stale:{lat_r:.2f}:{lng_r:.2f}:d{forecast_days}'
 
 
 def _parse_utc_iso(value: str) -> datetime:
@@ -155,11 +166,66 @@ class OpenMeteoWeatherService:
             'fetched_at_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         }
 
+    @staticmethod
+    def _parse_retry_after_seconds(response: requests.Response) -> float | None:
+        raw = response.headers.get('Retry-After') if hasattr(response, 'headers') and response.headers else None
+        if not raw:
+            return None
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except ValueError:
+            return None
+
+    def _fetch_batch_once_deduped(
+        self,
+        coords: list[tuple[float, float]],
+        forecast_days: int = 7,
+    ) -> list[dict[str, Any]]:
+        dedup_key = f"{forecast_days}:" + ','.join(f'{lat:.2f}:{lng:.2f}' for lat, lng in coords)
+        with _IN_FLIGHT_LOCK:
+            existing_event = _IN_FLIGHT_EVENTS.get(dedup_key)
+            if existing_event is None:
+                event = threading.Event()
+                _IN_FLIGHT_EVENTS[dedup_key] = event
+                is_owner = True
+            else:
+                event = existing_event
+                is_owner = False
+
+        if not is_owner:
+            event.wait(timeout=30.0)
+            result = _IN_FLIGHT_RESULTS.get(dedup_key)
+            if isinstance(result, Exception):
+                raise result
+            if isinstance(result, list):
+                return result
+
+        try:
+            result = self._fetch_batch(coords, forecast_days=forecast_days)
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT_RESULTS[dedup_key] = result
+            return result
+        except Exception as exc:
+            with _IN_FLIGHT_LOCK:
+                _IN_FLIGHT_RESULTS[dedup_key] = exc
+            raise
+        finally:
+            if is_owner:
+                event.set()
+                with _IN_FLIGHT_LOCK:
+                    _IN_FLIGHT_EVENTS.pop(dedup_key, None)
+
     def _fetch_batch(
         self,
         coords: list[tuple[float, float]],
         forecast_days: int = 7,
     ) -> list[dict[str, Any]]:
+        cooldown = cache.get(COOLDOWN_CACHE_KEY)
+        if cooldown is not None:
+            raise UpstreamRateLimitError(
+                'Open-Meteo rate limit active; skipping external call during cooldown.'
+            )
+
         lat_param = ','.join(f'{lat:.4f}' for lat, _ in coords)
         lng_param = ','.join(f'{lng:.4f}' for _, lng in coords)
         params = {
@@ -185,7 +251,37 @@ class OpenMeteoWeatherService:
                     timeout=timeout,
                 )
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
-                if response.status_code == 429 or 500 <= response.status_code < 600:
+                if response.status_code == 429:
+                    retry_after = self._parse_retry_after_seconds(response)
+                    body_text = ''
+                    try:
+                        body_text = str(response.text or '')
+                    except Exception:
+                        body_text = ''
+                    is_daily_or_long = (
+                        (retry_after is not None and retry_after > 5.0)
+                        or 'daily' in body_text.lower()
+                        or 'limit exceeded' in body_text.lower()
+                    )
+                    logger.warning(
+                        'Open-Meteo HTTP 429 (locations=%d, retry_after=%s, attempt=%d/%d, elapsed_ms=%.1f)',
+                        len(coords),
+                        retry_after,
+                        attempt + 1,
+                        MAX_RETRIES + 1,
+                        elapsed_ms,
+                    )
+                    if is_daily_or_long or attempt >= 1:
+                        cooldown_ttl = int(min(max(retry_after or 300.0, 60.0), 3600.0))
+                        cache.set(COOLDOWN_CACHE_KEY, {'retry_after': retry_after}, timeout=cooldown_ttl)
+                        raise UpstreamRateLimitError(
+                            'Open-Meteo rate limit exceeded. Please wait briefly and retry.'
+                        )
+                    wait_s = min(5.0, retry_after if retry_after is not None else RETRY_BACKOFF_BASE_SECONDS * (2**attempt))
+                    time.sleep(wait_s)
+                    continue
+
+                if 500 <= response.status_code < 600:
                     logger.warning(
                         'Open-Meteo batch transient HTTP %s (locations=%d, attempt=%d/%d, elapsed_ms=%.1f)',
                         response.status_code,
@@ -197,10 +293,6 @@ class OpenMeteoWeatherService:
                     if attempt < MAX_RETRIES:
                         time.sleep(RETRY_BACKOFF_BASE_SECONDS * (2**attempt))
                         continue
-                    if response.status_code == 429:
-                        raise UpstreamRateLimitError(
-                            'Open-Meteo rate limit exceeded. Please wait briefly and retry.'
-                        )
                     raise WeatherServiceError(
                         f'Open-Meteo returned HTTP {response.status_code}.'
                     )
@@ -383,10 +475,17 @@ class OpenMeteoWeatherService:
 
         return primary_obs, forecast_48h
 
-    def attach_weather_to_routes(self, routes: list[dict[str, Any]]) -> dict[str, Any]:
+    def attach_weather_to_routes(
+        self,
+        routes: list[dict[str, Any]],
+        *,
+        allow_degraded: bool = False,
+    ) -> dict[str, Any]:
         """
         Batch-fetch and cache Open-Meteo forecasts for all checkpoints across candidate routes,
         then attach nearest-hour weather observations and 0-48h slices to every checkpoint.
+        When allow_degraded=True, rate limits or transient outages fall back to stale cache or
+        explicitly mark weather unavailable instead of failing route planning.
         """
         t_start = time.monotonic()
         total_checkpoints = sum(len(route.get('checkpoints') or []) for route in routes)
@@ -403,6 +502,8 @@ class OpenMeteoWeatherService:
                     unique_coords.append(ck)
 
         series_by_coord: dict[tuple[float, float], dict[str, Any]] = {}
+        stale_coords: set[tuple[float, float]] = set()
+        unavailable_coords: set[tuple[float, float]] = set()
         missing_coords: list[tuple[float, float]] = []
         cache_hits = 0
 
@@ -418,65 +519,146 @@ class OpenMeteoWeatherService:
             missing_coords[start : start + MAX_BATCH_LOCATIONS]
             for start in range(0, len(missing_coords), MAX_BATCH_LOCATIONS)
         ]
-        api_requests_made = len(batches)
+        api_requests_made = 0
         ttl = self._get_cache_ttl()
+        rate_limited = False
+        degraded_errors: list[str] = []
 
-        if len(batches) == 1:
-            batch = batches[0]
-            batch_series = self._fetch_batch(batch, forecast_days=forecast_days)
+        def _handle_batch_failure(batch: list[tuple[float, float]], exc: Exception) -> None:
+            nonlocal rate_limited
+            if not allow_degraded:
+                raise exc
+            if isinstance(exc, UpstreamRateLimitError):
+                rate_limited = True
+            degraded_errors.append(str(exc))
+            for ck in batch:
+                stale = cache.get(_stale_cache_key(ck[0], ck[1], forecast_days))
+                if stale is not None:
+                    series_by_coord[ck] = stale
+                    stale_coords.add(ck)
+                else:
+                    unavailable_coords.add(ck)
+
+        def _store_batch_success(batch: list[tuple[float, float]], batch_series: list[dict[str, Any]]) -> None:
             for ck, parsed_series in zip(batch, batch_series):
                 series_by_coord[ck] = parsed_series
                 cache.set(_cache_key(ck[0], ck[1], forecast_days), parsed_series, timeout=ttl)
-        elif len(batches) > 1:
-            with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_BATCHES, len(batches))) as pool:
-                batch_results = list(
-                    pool.map(lambda b: self._fetch_batch(b, forecast_days=forecast_days), batches)
+                cache.set(
+                    _stale_cache_key(ck[0], ck[1], forecast_days),
+                    parsed_series,
+                    timeout=STALE_CACHE_TTL_SECONDS,
                 )
-            for batch, batch_series in zip(batches, batch_results):
-                for ck, parsed_series in zip(batch, batch_series):
-                    series_by_coord[ck] = parsed_series
-                    cache.set(_cache_key(ck[0], ck[1], forecast_days), parsed_series, timeout=ttl)
+
+        if len(batches) == 1:
+            batch = batches[0]
+            try:
+                api_requests_made += 1
+                batch_series = self._fetch_batch_once_deduped(batch, forecast_days=forecast_days)
+                _store_batch_success(batch, batch_series)
+            except (UpstreamRateLimitError, UpstreamTimeoutError, WeatherServiceError) as exc:
+                _handle_batch_failure(batch, exc)
+        elif len(batches) > 1:
+            def _run_one(b: list[tuple[float, float]]) -> tuple[list[tuple[float, float]], list[dict[str, Any]] | Exception]:
+                try:
+                    return b, self._fetch_batch_once_deduped(b, forecast_days=forecast_days)
+                except Exception as exc:
+                    return b, exc
+
+            with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_BATCHES, len(batches))) as pool:
+                results = list(pool.map(_run_one, batches))
+            api_requests_made = len(batches)
+            for batch, outcome in results:
+                if isinstance(outcome, Exception):
+                    _handle_batch_failure(batch, outcome)
+                else:
+                    _store_batch_success(batch, outcome)
 
         fetched_timestamps: list[str] = []
         observations_returned = 0
         for route in routes:
             for cp in route.get('checkpoints') or []:
                 ck = _coord_key(cp['lat'], cp['lng'])
+                if ck in unavailable_coords or ck not in series_by_coord:
+                    cp['weather'] = None
+                    cp['forecast_48h'] = []
+                    cp['weather_unavailable'] = True
+                    continue
+
                 series = series_by_coord[ck]
                 if series.get('fetched_at_utc'):
                     fetched_timestamps.append(series['fetched_at_utc'])
-                primary_obs, forecast_48h = self._match_nearest_hour(series, cp['eta_utc'])
+                try:
+                    primary_obs, forecast_48h = self._match_nearest_hour(series, cp['eta_utc'])
+                except WeatherCoverageError:
+                    if not allow_degraded:
+                        raise
+                    cp['weather'] = None
+                    cp['forecast_48h'] = []
+                    cp['weather_unavailable'] = True
+                    unavailable_coords.add(ck)
+                    continue
+
                 cp['weather'] = primary_obs
                 cp['forecast_48h'] = forecast_48h
+                cp['weather_stale'] = ck in stale_coords
                 observations_returned += 1
 
         total_ms = (time.monotonic() - t_start) * 1000.0
         logger.info(
             'Weather attachment complete: checkpoints=%d unique_grid=%d cache_hits=%d '
-            'cache_misses=%d api_requests=%d observations=%d elapsed_ms=%.1f',
+            'stale_hits=%d unavailable=%d api_requests=%d observations=%d elapsed_ms=%.1f',
             total_checkpoints,
             len(unique_coords),
             cache_hits,
-            len(missing_coords),
+            len(stale_coords),
+            len(unavailable_coords),
             api_requests_made,
             observations_returned,
             total_ms,
         )
 
+        fetched_at = (
+            max(fetched_timestamps)
+            if fetched_timestamps
+            else datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        )
+        if unavailable_coords and (observations_returned == 0):
+            weather_status = 'unavailable'
+        elif unavailable_coords:
+            weather_status = 'partial'
+        elif stale_coords:
+            weather_status = 'stale'
+        else:
+            weather_status = 'ok'
+
+        warning_msg: str | None = None
+        if weather_status == 'stale':
+            warning_msg = (
+                f'Live Open-Meteo weather could not be refreshed ({degraded_errors[0] if degraded_errors else "rate limited"}). '
+                f'Showing cached weather from {fetched_at}.'
+            )
+        elif weather_status in ('partial', 'unavailable'):
+            reason = degraded_errors[0] if degraded_errors else 'Open-Meteo weather unavailable.'
+            warning_msg = (
+                f'{reason} Route geometry and ETAs remain available, but weather risk '
+                f'cannot be verified for checkpoints without live or cached weather.'
+            )
+
         return {
             'provider': 'Open-Meteo Forecast API',
+            'status': weather_status,
+            'rate_limited': rate_limited,
+            'warning': warning_msg,
             'total_checkpoints': total_checkpoints,
             'unique_locations': len(unique_coords),
             'cache_hits': cache_hits,
+            'stale_hits': len(stale_coords),
+            'unavailable_locations': len(unavailable_coords),
             'cache_misses': len(missing_coords),
             'api_requests_made': api_requests_made,
             'observations_returned': observations_returned,
             'elapsed_ms': round(total_ms, 1),
-            'fetched_at_utc': (
-                max(fetched_timestamps)
-                if fetched_timestamps
-                else datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-            ),
+            'fetched_at_utc': fetched_at,
             'cache_ttl_seconds': ttl,
             'forecast_horizon_hours': FORECAST_SLIDER_MAX_HOURS,
             'units': {

@@ -35,10 +35,22 @@ export function ForecastSlider({
         {fetchedLabel && (
           <span
             className="freshness-pill"
-            title={`Open-Meteo fetched at ${weatherMeta?.fetched_at_utc} (${weatherMeta?.cache_hits ?? 0} cache hits)`}
+            title={
+              weatherMeta?.warning ||
+              `Open-Meteo fetched at ${weatherMeta?.fetched_at_utc} (${weatherMeta?.cache_hits ?? 0} cache hits)`
+            }
           >
-            <Database size={11} /> {fetchedLabel}
-            {typeof weatherMeta?.cache_hits === 'number' && weatherMeta.cache_hits > 0
+            <Database size={11} />{' '}
+            {weatherMeta?.status === 'unavailable'
+              ? 'Weather unavailable'
+              : weatherMeta?.status === 'stale'
+                ? `Cached ${fetchedLabel}`
+                : weatherMeta?.status === 'partial'
+                  ? `Partial · ${fetchedLabel}`
+                  : fetchedLabel}
+            {weatherMeta?.status === 'ok' &&
+            typeof weatherMeta?.cache_hits === 'number' &&
+            weatherMeta.cache_hits > 0
               ? ` · ${weatherMeta.cache_hits} cached`
               : ''}
           </span>

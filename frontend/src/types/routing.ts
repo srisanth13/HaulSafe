@@ -380,8 +380,13 @@ export interface RoutePlanResponse {
     recommendation?: RouteRecommendation;
     weather?: {
       provider: string;
+      status?: 'ok' | 'stale' | 'partial' | 'unavailable';
+      rate_limited?: boolean;
+      warning?: string | null;
       unique_locations?: number;
       cache_hits?: number;
+      stale_hits?: number;
+      unavailable_locations?: number;
       cache_misses?: number;
       api_requests_made?: number;
       fetched_at_utc?: string;

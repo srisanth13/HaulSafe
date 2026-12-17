@@ -305,16 +305,32 @@ class TruckRoutePlanView(APIView):
                 )
 
             weather_meta = OpenMeteoWeatherService().attach_weather_to_routes(
-                route_plan['routes']
-            )
-            ranked_routes, recommendation = score_and_rank_routes(
                 route_plan['routes'],
-                cargo_weight_lb=data['cargo_weight_lb'],
-                routing_preference=data['routing_preferences'],
+                allow_degraded=True,
             )
+            if isinstance(weather_meta, dict) and weather_meta.get('status') in (
+                'stale',
+                'partial',
+                'unavailable',
+            ):
+                ranked_routes, recommendation = score_and_rank_routes(
+                    route_plan['routes'],
+                    cargo_weight_lb=data['cargo_weight_lb'],
+                    routing_preference=data['routing_preferences'],
+                    allow_unavailable_weather=True,
+                    weather_meta=weather_meta,
+                )
+            else:
+                ranked_routes, recommendation = score_and_rank_routes(
+                    route_plan['routes'],
+                    cargo_weight_lb=data['cargo_weight_lb'],
+                    routing_preference=data['routing_preferences'],
+                )
             route_plan['routes'] = ranked_routes
             route_plan['meta']['weather'] = weather_meta
             route_plan['meta']['recommendation'] = recommendation
+            if isinstance(weather_meta, dict) and weather_meta.get('warning'):
+                route_plan['meta'].setdefault('warnings', []).append(weather_meta['warning'])
             route_plan['meta']['nws_alerts'] = NwsAlertsService().get_alerts_for_routes(
                 ranked_routes
             )
